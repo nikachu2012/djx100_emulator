@@ -283,10 +283,15 @@ struct Board : c55::Bus {
             return v;
         }
         case 0x1A08: {                                       // ICSTR
-            uint16_t v = io[0x1A08] & ~(0x0008 | 0x0010 | 0x1000);
-            if (rrdy) v |= 0x0008;
-            if (xrdy) v |= 0x0010;
-            if (i2c_state) v |= 0x1000;
+            uint16_t v = io[0x1A08] & ~(0x0007 | 0x0008 | 0x0010 | 0x0020 | 0x0200 | 0x1000);
+            if (i2c_pending & (1u << 1)) v |= 0x0001;        // AL
+            if (i2c_pending & (1u << 2)) v |= 0x0002;        // NACK
+            if (i2c_pending & (1u << 3)) v |= 0x0004;        // ARDY
+            if (rrdy) v |= 0x0008;                           // ICRRDY
+            if (xrdy) v |= 0x0010;                           // ICXRDY
+            if (i2c_pending & (1u << 6)) v |= 0x0020;        // SCD
+            if (i2c_pending & (1u << 7)) v |= 0x0200;        // AAS
+            if (i2c_state) v |= 0x1000;                      // BB
             return v;
         }
         case 0x1A18: rrdy = false; return io[0x1A18];         // ICDRR
@@ -359,6 +364,14 @@ struct Board : c55::Bus {
             if (stock && (v & 0x8000) && !was && !(v & 0x0004)) dma_start(a, v);   // software-started transfer
             return;
         }
+        case 0x1A08: {                                       // ICSTR: write 1 to clear status flags (SPRUH16B)
+            if (v & 0x0001) i2c_pending &= (uint16_t)~(1u << 1);   // AL
+            if (v & 0x0002) i2c_pending &= (uint16_t)~(1u << 2);   // NACK
+            if (v & 0x0004) i2c_pending &= (uint16_t)~(1u << 3);   // ARDY
+            if (v & 0x0020) i2c_pending &= (uint16_t)~(1u << 6);   // SCD
+            io[0x1A08] &= (uint16_t)~(v & 0x2027);
+            return;
+        }
         case 0x1A20: dxr = v; dxr_full = true; xrdy = false; io[0x1A20] = v; return;   // ICDXR
         case 0x3005: io[0x3005] = v; if (v & 3) spi_char(v); return;   // SPI CMD2: one character
         case 0x1A24:                                         // ICMDR
@@ -375,6 +388,9 @@ struct Board : c55::Bus {
                 if (xrdy) set_code(5);
                 i2c_next = cpu.cycles + i2c_byte_cycles();     // address byte
                 io[0x1A24] &= (uint16_t)~0x2000;
+            } else if (i2c_state == 2 && (v & 0x0800) && m_count >= io[0x1A14]) {
+                // Deferred STP written after non-STOP master transfer reached CNT == 0
+                finish_master();
             }
             return;
         default:
@@ -597,7 +613,11 @@ struct Board : c55::Bus {
         }
         while (i2c_state == 2 && now >= i2c_next) {
             if (!dxr_full) {                                   // master waits for data (clock held low)
-                if (m_count >= io[0x1A14]) { finish_master(); break; }
+                if (m_count >= io[0x1A14]) {
+                    if (io[0x1A24] & 0x0800) finish_master();  // STP=1: auto-STOP at CNT=0
+                    else set_code(3);                          // STP=0: hold bus (BB=1) & raise ARDY until STP/STT
+                    break;
+                }
                 i2c_next = now + i2c_byte_cycles() / 9;
                 break;
             }
@@ -605,7 +625,11 @@ struct Board : c55::Bus {
             char c = (char)(dxr & 0xFF);
             if (m_sar == 0x7F) cpu_rx(c); else dev_cur.push_back((uint8_t)c);
             m_count++;
-            if (m_count >= io[0x1A14]) { finish_master(); break; }
+            if (m_count >= io[0x1A14]) {
+                if (io[0x1A24] & 0x0800) finish_master();
+                else set_code(3);                              // STP=0: hold bus (BB=1) & raise ARDY until STP/STT
+                break;
+            }
             xrdy = true;
             set_code(5);
             i2c_next += i2c_byte_cycles();
@@ -644,6 +668,7 @@ struct Board : c55::Bus {
     }
     uint64_t i2c_next_event(uint64_t now) const
     {
+        if (i2c_state == 2 && m_count >= io[0x1A14] && !(io[0x1A24] & 0x0800)) return UINT64_MAX;
         if (i2c_state || (!cpu_tx.empty() && dsp_ready())) return std::max(i2c_next, now + 1);
         return UINT64_MAX;
     }
