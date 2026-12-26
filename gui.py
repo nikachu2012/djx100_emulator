@@ -707,7 +707,7 @@ class App:
             dsp = (f'{c.fw_name}   DSP load {st.dsp_load:4.1f}% (peak {st.dsp_load_peak:5.1f}%)  '
                    f'{st.mips:5.1f} MIPS emulated  lag {st.fw_queue * 10:3d} ms  UART {st.uart_tx}/{st.uart_rx} B')
             if st.halted:
-                dsp += '  HALTED: ' + c.lib.djx_fw_error().decode()
+                dsp += '  HALTED: ' + c.dsp_error()
             self.stat.config(text=f'{dsp}\nrt x{self.e.rt_factor:4.1f}  ADC rms {st.adc_rms:5.0f} LSB  '
                                   f'AGC {st.agc_db:5.1f} dB  clip {st.adc_clip}  AMBE packets {st.frames_to_ambe} '
                                   f'(decoded {st.speech_packets})  IF: {self.if_var.get()}  '

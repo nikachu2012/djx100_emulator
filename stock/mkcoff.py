@@ -26,8 +26,8 @@ open(os.path.join(out, base + '.cmd'), 'w').write('\n'.join(cmd) + '\n')
 
 
 def run(*a):
-    # Linux 版 dis55 は不正な SWAP のオペランドに未初期化のバイトを出すので、デコードできない文字は置換する
-    r = subprocess.run(a, cwd=out, capture_output=True, text=True, errors='replace')
+    # Linux 版 dis55 は不正な SWAP のオペランドに未初期化のバイトを出すため、Windows CP932 環境でも安全に扱えるよう latin-1 で読み書きする
+    r = subprocess.run(a, cwd=out, capture_output=True, text=True, encoding='latin-1', errors='replace')
     if r.returncode:
         sys.exit(r.stdout + r.stderr)
     return r.stdout
@@ -36,5 +36,5 @@ def run(*a):
 run(os.path.join(CG, 'bin', 'cl55'), '-vcpu:3.3', '--memory_model=large', '-c', base + '.asm')
 run(os.path.join(CG, 'bin', 'cl55'), '-z', '-q', '-a', base + '.obj', base + '.cmd', '-o', base + '.out')
 dis = run(os.path.join(CG, 'bin', 'dis55'), '-r', '-q', '-i', base + '.out')
-open(os.path.join(out, base + '_r.dis'), 'w').write(dis)
+open(os.path.join(out, base + '_r.dis'), 'w', encoding='latin-1').write(dis)
 print('wrote', os.path.join(out, base + '_r.dis'), len(dis.splitlines()), 'lines')

@@ -72,6 +72,20 @@ KEY_CODES = {'0': 0, '1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7, '8'
              'SET': 11, 'MODE': 12, 'STEP': 13, 'V/M': 14, 'SCAN': 15, 'MONI/SQL': 16, 'FUNC': 17}
 
 
+def _cpath(p):
+    """path for the core's fopen(): the ANSI code page on Windows"""
+    if os.name != 'nt':
+        return os.fsencode(p)
+    try:
+        return p.encode('mbcs')
+    except UnicodeEncodeError:
+        raise RuntimeError(f'path has characters outside the Windows ANSI code page: {p}') from None
+
+
+def _cstr(b):
+    return b.decode('mbcs', 'replace') if os.name == 'nt' else b.decode('utf-8', 'replace')
+
+
 def _first_file(cands):
     for c in cands:
         if c and os.path.isfile(c):
@@ -88,6 +102,9 @@ def stock_bin():
 
 def stock_listing(binpath):
     """the dis55 listing of the stock image (made once with the TI C5500 tools, stock/mkcoff.py)"""
+    cand = os.path.splitext(os.path.abspath(binpath))[0] + '_r.dis'
+    if os.path.isfile(cand):
+        return cand
     if os.path.isfile(STOCK_DIS):
         return STOCK_DIS
     import subprocess
@@ -158,11 +175,12 @@ class Core:
             return self.fw_error
         try:
             dis = stock_listing(binpath)
+            paths = [_cpath(p) for p in (binpath, dis)]
         except Exception as ex:
             self.fw_error = str(ex)
             return self.fw_error
-        e = self.lib.djx_load_firmware(binpath.encode(), dis.encode(), b'')
-        self.fw_error = e.decode() if e else None
+        e = self.lib.djx_load_firmware(*paths, b'')
+        self.fw_error = _cstr(e) if e else None
         self.fw_name = None if e else os.path.basename(binpath)
         return self.fw_error
 
@@ -186,13 +204,13 @@ class Core:
                 dis = os.path.join(os.path.dirname(os.path.abspath(dsp_bin)), 'dspx_core_r.dis')
             else:
                 dis = stock_listing(dsp_bin)
+            paths = [_cpath(p) for p in (cpu_flash, cpu_option, eeprom, dsp_bin, dis)]
         except Exception as ex:
             self.fw_error = str(ex)
             return self.fw_error
         os.makedirs(os.path.dirname(eeprom), exist_ok=True)
-        e = self.lib.djx_radio_load(cpu_flash.encode(), cpu_option.encode(), eeprom.encode(), dsp_bin.encode(),
-                                    dis.encode())
-        self.fw_error = e.decode() if e else None
+        e = self.lib.djx_radio_load(*paths)
+        self.fw_error = _cstr(e) if e else None
         self.fw_name = None if e else 'CPU ' + os.path.basename(cpu_flash) + ' + ' + os.path.basename(dsp_bin)
         self.lcd_buf = np.zeros(320 * 240, np.uint32)
         return self.fw_error
@@ -216,7 +234,9 @@ class Core:
 
     def radio_time(self): return self.lib.djx_radio_time()
 
-    def radio_error(self): return self.lib.djx_radio_error().decode()
+    def dsp_error(self): return _cstr(self.lib.djx_fw_error())
+
+    def radio_error(self): return _cstr(self.lib.djx_radio_error())
 
     def set_cpi(self, cpi): self.lib.djx_radio_set_cpi(int(cpi))
 
