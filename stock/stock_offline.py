@@ -45,7 +45,7 @@ w = wave.open(a.out, 'wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate
 st = c.status()
 print(f'processed {n / src.rate:.1f} s in {dt:.1f} s; audio {len(au) / 24000:.1f} s rms {au.astype(float).std():.0f} -> {a.out}')
 print(f'DSP load {st.dsp_load:.1f}% peak {st.dsp_load_peak:.1f}%  lag {st.fw_queue * 10} ms  UART {st.uart_tx}/{st.uart_rx} B  '
-      f'AMBE channel packets {st.frames_to_ambe} decoded {st.speech_packets}  halted {st.halted} {c.lib.djx_fw_error().decode() if st.halted else ""}')
+      f'AMBE channel packets {st.frames_to_ambe} decoded {st.speech_packets}  halted {st.halted} {c.dsp_error() if st.halted else ""}')
 seen = {}
 for t, l in lines:
     k = l[:2]
