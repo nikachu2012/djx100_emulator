@@ -102,6 +102,7 @@ struct Board : c55::Bus {
     bool rrdy = false, xrdy = false, dxr_full = false;
     uint16_t dxr = 0;
     unsigned m_count = 0;
+    bool m_hold = false;                              // state 2, all bytes sent with STP=0: bus held until STP / STT
     std::string cpu_rx_cur;
     std::deque<std::string> cpu_lines;
     unsigned i2c_lines_rx = 0, i2c_cmds = 0;
@@ -290,7 +291,7 @@ struct Board : c55::Bus {
             if (rrdy) v |= 0x0008;                           // ICRRDY
             if (xrdy) v |= 0x0010;                           // ICXRDY
             if (i2c_pending & (1u << 6)) v |= 0x0020;        // SCD
-            if (i2c_pending & (1u << 7)) v |= 0x0200;        // AAS
+            if (i2c_state == 1) v |= 0x0200;                 // AAS: level, until the STOP
             if (i2c_state) v |= 0x1000;                      // BB
             return v;
         }
@@ -376,11 +377,13 @@ struct Board : c55::Bus {
         case 0x3005: io[0x3005] = v; if (v & 3) spi_char(v); return;   // SPI CMD2: one character
         case 0x1A24:                                         // ICMDR
             io[0x1A24] = v;
-            if (!(v & 0x0020)) { i2c_state = 0; i2c_pending = 0; rrdy = xrdy = dxr_full = false; return; }
+            if (!(v & 0x0020)) { i2c_state = 0; i2c_pending = 0; rrdy = xrdy = dxr_full = m_hold = false; return; }
             if ((v & 0x2400) == 0x2400 && (v & 0x0200)) {    // STT + MST + TRX: master write
                 if (i2c_state == 1) { set_code(1); io[0x1A24] &= (uint16_t)~0x2400; return; }   // arbitration lost
                 i2c_state = 2;
                 m_count = 0;
+                m_hold = false;
+                i2c_pending &= (uint16_t)~(1u << 3);           // registers in use again: ARDY drops
                 m_sar = io[0x1A1C] & 0x3FF;
                 dev_cur.clear();
                 if (m_sar == 0x7F) cpu_rx_cur.clear();
@@ -388,8 +391,10 @@ struct Board : c55::Bus {
                 if (xrdy) set_code(5);
                 i2c_next = cpu.cycles + i2c_byte_cycles();     // address byte
                 io[0x1A24] &= (uint16_t)~0x2000;
-            } else if (i2c_state == 2 && (v & 0x0800) && m_count >= io[0x1A14]) {
-                // Deferred STP written after non-STOP master transfer reached CNT == 0
+            } else if (m_hold && (v & 0x2600) == 0x2400) {   // repeated START, master read: no device answers
+                finish_master();
+                set_code(2);
+            } else if (m_hold && (v & 0x0800)) {             // STP written after the transfer: STOP now
                 finish_master();
             }
             return;
@@ -611,13 +616,9 @@ struct Board : c55::Bus {
                 i2c_next = now + i2c_byte_cycles();
             }
         }
-        while (i2c_state == 2 && now >= i2c_next) {
+        while (i2c_state == 2 && !m_hold && now >= i2c_next) {
             if (!dxr_full) {                                   // master waits for data (clock held low)
-                if (m_count >= io[0x1A14]) {
-                    if (io[0x1A24] & 0x0800) finish_master();  // STP=1: auto-STOP at CNT=0
-                    else set_code(3);                          // STP=0: hold bus (BB=1) & raise ARDY until STP/STT
-                    break;
-                }
+                if (m_count >= io[0x1A14]) { end_of_count(); break; }
                 i2c_next = now + i2c_byte_cycles() / 9;
                 break;
             }
@@ -625,17 +626,20 @@ struct Board : c55::Bus {
             char c = (char)(dxr & 0xFF);
             if (m_sar == 0x7F) cpu_rx(c); else dev_cur.push_back((uint8_t)c);
             m_count++;
-            if (m_count >= io[0x1A14]) {
-                if (io[0x1A24] & 0x0800) finish_master();
-                else set_code(3);                              // STP=0: hold bus (BB=1) & raise ARDY until STP/STT
-                break;
-            }
+            if (m_count >= io[0x1A14]) { end_of_count(); break; }
             xrdy = true;
             set_code(5);
             i2c_next += i2c_byte_cycles();
         }
     }
-    void finish_master()
+    void end_of_count()
+    {
+        if (io[0x1A24] & 0x0800) { finish_master(); return; }  // STP=1: automatic STOP
+        commit_master();
+        m_hold = true;                                         // STP=0: bus held (BB=1), ARDY raised once
+        set_code(3);
+    }
+    void commit_master()                                       // the bytes sent so far have reached the device
     {
         if (m_sar != 0x7F && !dev_cur.empty()) {
             char b[16];
@@ -647,6 +651,12 @@ struct Board : c55::Bus {
             if (m_sar == 0x1A && dev_cur.size() == 2) codec_regs[dev_cur[0] >> 1] = ((dev_cur[0] & 1) << 8) | dev_cur[1];
             dev_cur.clear();
         }
+    }
+    void finish_master()
+    {
+        commit_master();
+        m_hold = false;
+        i2c_pending &= (uint16_t)~(1u << 3);
         io[0x1A24] &= (uint16_t)~(0x0400 | 0x0200 | 0x0800 | 0x2000);
         xrdy = false;
         i2c_state = 0;
@@ -668,7 +678,7 @@ struct Board : c55::Bus {
     }
     uint64_t i2c_next_event(uint64_t now) const
     {
-        if (i2c_state == 2 && m_count >= io[0x1A14] && !(io[0x1A24] & 0x0800)) return UINT64_MAX;
+        if (m_hold) return UINT64_MAX;                         // only an ICMDR write ends the hold
         if (i2c_state || (!cpu_tx.empty() && dsp_ready())) return std::max(i2c_next, now + 1);
         return UINT64_MAX;
     }
