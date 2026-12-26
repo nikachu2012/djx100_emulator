@@ -53,6 +53,9 @@ struct Status {
     unsigned uart_tx, uart_rx, i2c_lines, halted;
 };
 
+// SDR samples waiting for the radio, with the centre frequency they were received at
+struct RawChunk { std::vector<float> iq; double center = 0, fs = 0; bool live = false; };
+
 struct Emu {
     std::mutex mtx;
     // input / channelizer
@@ -136,6 +139,15 @@ struct Emu {
     double n0_wide = 0;                      // noise per fs1 FFT bin from the whole SDR band (0 = unknown)
     uint64_t wide_n = 0;
     std::atomic<double> rf_dbm{-127.0}, rf_snr{-10.0};
+    // whole radio: raw IQ is channelized right before the 10 ms slice that uses it, at the frequency the firmware has
+    // tuned by then. (A scan steps every ~17 ms: channelized ahead of time, the radio looked at stale channels.)
+    std::deque<RawChunk> raw;                // qmtx
+    RawChunk cur; size_t cur_pos = 0;        // the chunk in use (worker; CPU thread inside the slice)
+    size_t raw_n = 0;                        // complex samples in raw (qmtx)
+    double center = 0; bool auto_tune = false, live = false;   // djx_set_center (qmtx)
+    uint32_t rf_tuned = 0;                   // frequency the channelizer is on (worker)
+    std::chrono::steady_clock::time_point tune_at;
+    bool rf_fresh = false;                   // first level measurement after a retune: short, not smoothed
     double rf_floor_dbm = -127.0;            // receiver noise floor in the channel (12 kHz, NF ~6 dB)
     std::atomic<double> rf_gain_db{0.0};     // antenna level offset (GUI)
     std::atomic<bool> rf_quiet{true};        // no SDR data for 300 ms: receiver noise only
@@ -207,6 +219,7 @@ struct RadioCpuThread {
     const char *err = nullptr;
     std::vector<std::string> cmds;           // CPU -> DSP lines produced during the slice
     int ready = 0;                           // DSP ready line as seen by the CPU during the slice
+    int pins[2] = {0, 0};                    // DSP GPIO14 / GPIO15, the scan stop lines (the same way)
     double cpu_s = 0;                        // wall time spent in the CPU simulator (DJX_PERF)
     void start()
     {
@@ -239,6 +252,8 @@ static void radio_to_dsp(const uint8_t *d, int n)      // called by the CPU thre
     g_cpu_th->cmds.push_back(c);
 }
 static int radio_dsp_ready(void) { return g_cpu_th->ready; }
+static int radio_on_tune(uint32_t hz);
+static int radio_dsp_pin(int pin) { return g_cpu_th->pins[pin == 15]; }
 
 // whole radio: one 10 ms step of the CPU and of the DSP (fwmtx held). Returns the DSP's 48 kHz samples.
 // Which receiver is in use: the firmware leaves the BK1068 powered and tuned (and its DAC volume set) after it
@@ -286,6 +301,7 @@ static int radio_step(const uint16_t *blk, int16_t *a, int max)
     if (g->rf_quiet) rxcpu_set_rf(g->rf_floor_dbm + g->rf_gain_db, -10.0);   // no antenna signal
     else rxcpu_set_rf(g->rf_dbm, g->rf_snr);
     g_cpu_th->ready = g->dsp_run ? tsim_dsp_ready() : 0;
+    for (int k = 0; k < 2; k++) g_cpu_th->pins[k] = g->dsp_run ? tsim_dsp_gpio(14 + k) : 0;
     g_cpu_th->cmds.clear();
     g_cpu_th->run_async();
     int na = 480;
@@ -392,38 +408,106 @@ static int radio_step(const uint16_t *blk, int16_t *a, int max)
     return na;
 }
 
+static void channelize(Emu *e, const float *iq, int n);
+static void design_decimator(Emu *e);
+static void wide_floor(Emu *e, const float *iq, int n);
+
+// Whole radio: the next 10 ms ADC block from the raw IQ queue. 1: blk filled; 0: no samples by `due`;
+// -1: nothing to do yet (waiting for the SDR to move to the tuned frequency); -2: stop
+static int radio_feed(std::array<uint16_t, 720> &blk, std::chrono::steady_clock::time_point due)
+{
+    typedef std::chrono::steady_clock clk;
+    RawChunk &cur = g->cur;
+    size_t &pos = g->cur_pos;
+    int wfm_left = 0;                                    // WFM: no ADC blocks, 10 ms of input per slice
+    {   // the receiver in use may have changed (main / BK1068)
+        std::lock_guard<std::mutex> lk(g->mtx);
+        int m = g->want_wfm ? MODE_WFM : (g->mode == MODE_WFM ? MODE_FM : g->mode);
+        if (m != g->mode) { g->mode = m; design_decimator(g); g->rf_buf.clear(); }
+        if (g->mode == MODE_WFM) wfm_left = std::max(1, (int)(g->fs_in / 100));
+    }
+    const bool wfm = wfm_left > 0;
+    uint32_t hz = g->tuned_hz;
+    if (hz != g->rf_tuned) {
+        g->rf_tuned = hz;
+        g->tune_at = clk::now();
+        g->rf_buf.clear();
+        g->rf_fresh = true;
+    }
+    for (;;) {
+        if (pos * 2 >= cur.iq.size()) {
+            {
+                std::unique_lock<std::mutex> lk(g->qmtx);
+                if (!g->qcv.wait_until(lk, due, [] { return g->stop || !g->raw.empty(); })) return 0;
+                if (g->stop) return -2;
+                cur = std::move(g->raw.front());
+                g->raw.pop_front();
+                g->raw_n -= cur.iq.size() / 2;
+                pos = 0;
+            }
+            g->qcv.notify_all();
+            std::lock_guard<std::mutex> lk(g->mtx);
+            if (cur.fs == g->fs_in) wide_floor(g, cur.iq.data(), (int)(cur.iq.size() / 2));
+        }
+        std::lock_guard<std::mutex> lk(g->mtx);
+        if (cur.fs != g->fs_in) { cur.iq.clear(); continue; }   // left over from another source
+        int n = (int)std::min(cur.iq.size() / 2 - pos, (size_t)std::max(1.0, g->fs_in / 1000));
+        if (wfm) n = std::min(n, wfm_left);
+        if (cur.center != 0 && hz) {
+            double off = hz - cur.center;
+            if (std::fabs(off) > 0.47 * g->fs_in) {             // outside the band of these samples
+                if (cur.live && clk::now() - g->tune_at < std::chrono::milliseconds(500)) {
+                    cur.iq.clear();                             // the SDR is about to move: radio time waits for it
+                    return -1;
+                }
+                std::fill(cur.iq.begin() + (long)(2 * pos), cur.iq.begin() + (long)(2 * (pos + (size_t)n)), 0.0f);
+            } else {
+                g->offset = off;
+                g->nco_step = -2 * M_PI * off / g->fs_in;
+            }
+        }
+        channelize(g, cur.iq.data() + 2 * pos, n);
+        pos += (size_t)n;
+        if (wfm) {
+            if ((wfm_left -= n) <= 0) { blk.fill(2048); return 1; }
+            continue;
+        }
+        std::lock_guard<std::mutex> ql(g->qmtx);
+        if (!g->q.empty()) { blk = g->q.front(); g->q.pop_front(); return 1; }
+    }
+}
+
 static void worker_main()
 {
     for (;;) {
         std::array<uint16_t, 720> blk;
-        {
-            std::unique_lock<std::mutex> lk(g->qmtx);
-            if (g->radio) {
+        if (g->radio) {
                 // the radio keeps running without SDR data (quiet ADC input), paced by the wall clock: one 10 ms
                 // block per 10 ms deadline (as fast as possible while behind, at most 0.2 s of catch-up)
                 static auto due = std::chrono::steady_clock::now();
                 auto now = std::chrono::steady_clock::now();
                 if (now - due > std::chrono::milliseconds(200)) due = now;
-                g->qcv.wait_until(lk, due, [] { return g->stop || !g->q.empty(); });
-                if (g->stop) return;
-                if (g->q.empty()) {
+                int r = radio_feed(blk, due);
+                if (r == -2) return;
+                if (r == -1) { g->last_blk = std::chrono::steady_clock::now(); continue; }
+                if (r == 0) {
                     if (std::chrono::steady_clock::now() - g->last_blk < std::chrono::milliseconds(300)) { due += std::chrono::milliseconds(10); continue; }
                     blk.fill(2048);
                     due += std::chrono::milliseconds(10);
                 } else {
                     due = std::chrono::steady_clock::now();
-                    blk = g->q.front();
-                    g->q.pop_front();
-                    g->last_blk = std::chrono::steady_clock::now();
+                    g->last_blk = due;
                 }
-            } else {
+        } else {
+            {
+                std::unique_lock<std::mutex> lk(g->qmtx);
                 g->qcv.wait(lk, [] { return g->stop || !g->q.empty(); });
                 if (g->stop) return;
                 blk = g->q.front();
                 g->q.pop_front();
             }
+            g->qcv.notify_all();
         }
-        g->qcv.notify_all();
         int16_t a[960];
         int na;
         tsim_stats ts;
@@ -561,7 +645,7 @@ static void adc_sample(Emu *e, double r)
                 memcpy(blk.data(), e->adc_buf, sizeof e->adc_buf);
                 std::unique_lock<std::mutex> lk(e->qmtx);
                 // back-pressure: at most 0.5 s of signal ahead of the simulated DSP
-                e->qcv.wait(lk, [e] { return e->q.size() < 50 || e->stop; });
+                if (!e->radio) e->qcv.wait(lk, [e] { return e->q.size() < 50 || e->stop; });   // radio: called by the worker
                 e->q.push_back(blk);
                 lk.unlock();
                 e->qcv.notify_all();
@@ -653,7 +737,8 @@ static void rf_measure(Emu *e)
     size_t qi = (size_t)((double)nb.size() * q);
     std::nth_element(nb.begin(), nb.begin() + (long)qi, nb.end());
     double n0 = nb[qi] / -std::log(1.0 - q);                         // quantile of an exponential -> mean
-    if (e->n0_wide > 0 && (wfm || e->n0_wide < n0)) n0 = e->n0_wide;  // the SDR band's floor when it is lower
+    double nw = e->n0_wide * (double)N / 2048;                        // (scaled for the short first measurement)
+    if (nw > 0 && (wfm || nw < n0)) n0 = nw;                          // the SDR band's floor when it is lower
     double rel_db, snr_db;
     if (n0 <= 1e-30) { rel_db = pin > 1e-30 ? 60 : 0; }
     else rel_db = 10 * std::log10(std::max(1.0, pin / (n0 * nin)));
@@ -662,8 +747,38 @@ static void rf_measure(Emu *e)
     snr_db = 10 * std::log10(std::max(snr, 1e-3));
     double dbm = e->rf_floor_dbm + (wfm ? 12.0 : 0.0) + rel_db + e->rf_gain_db;   // 200 kHz: floor +12 dB
     // light smoothing (the CPU averages 5 readings itself)
-    e->rf_dbm = 0.5 * e->rf_dbm + 0.5 * dbm;
-    e->rf_snr = 0.5 * e->rf_snr + 0.5 * snr_db;
+    double k = e->rf_fresh ? 1.0 : 0.5;
+    e->rf_dbm = (1 - k) * e->rf_dbm + k * dbm;
+    e->rf_snr = (1 - k) * e->rf_snr + k * snr_db;
+    e->rf_fresh = false;
+}
+
+// The firmware has just tuned the receiver (CPU thread, inside its slice). The level detectors of the radio settle at
+// once and an FM scan looks at them within ~10 ms, so measure the new channel right here on the samples around the
+// current position instead of a slice later. Returns 0 (end the slice) when the SDR first has to move there.
+static int radio_on_tune(uint32_t hz)
+{
+    std::lock_guard<std::mutex> lk(g->mtx);
+    const RawChunk &c = g->cur;
+    if (g->rf_quiet || g->mode == MODE_WFM || c.center == 0 || c.fs != g->fs_in) return 1;
+    double off = hz - c.center;
+    if (std::fabs(off) > 0.47 * g->fs_in) {
+        rxcpu_set_rf(g->rf_floor_dbm + g->rf_gain_db, -10.0);
+        return c.live ? 0 : 1;
+    }
+    const size_t N = 512, D = (size_t)g->D, L = g->h.size(), need = (N - 1) * D + L, have = c.iq.size() / 2;
+    if (have < need) return 1;                                        // short blocks: the slice's own measurement
+    size_t at = std::min(g->cur_pos > need ? g->cur_pos - need : 0, have - need);
+    std::vector<cd> x(need);
+    cd z(1, 0), rot = std::polar(1.0, -2 * M_PI * off / g->fs_in);
+    for (size_t i = 0; i < need; i++) { x[i] = cd(c.iq[2 * (at + i)], c.iq[2 * (at + i) + 1]) * z; z *= rot; }
+    g->rf_buf.assign(N, cd(0, 0));
+    for (size_t k = 0; k < N; k++) for (size_t i = 0; i < L; i++) g->rf_buf[k] += x[k * D + i] * g->h[i];
+    g->rf_fresh = true;
+    rf_measure(g);
+    g->rf_buf.clear();
+    rxcpu_set_rf(g->rf_dbm, g->rf_snr);
+    return 1;
 }
 
 // Noise floor from the whole SDR band: 20th percentile of a 4096-point spectrum of the raw input every ~0.25 s
@@ -690,7 +805,8 @@ static void push_fs1(Emu *e, cd x)
 {
     if (e->radio) {
         e->rf_buf.push_back(x);
-        if (e->rf_buf.size() >= 2048) { rf_measure(e); e->rf_buf.clear(); }
+        if (e->rf_buf.size() >= (e->rf_fresh ? 512u : 2048u)) {   // 5 ms after a retune, then 21 ms
+            rf_measure(e); e->rf_buf.clear(); }
     }
     if (e->mode == MODE_WFM) {
         e->ring_pre[e->ring_pos] = x;
@@ -760,20 +876,40 @@ DJX_API void djx_set_mode(int mode)
 DJX_API void djx_set_volume(double v) { std::lock_guard<std::mutex> lk(g->mtx); g->volume = v; }
 DJX_API void djx_set_squelch_db(double db) { std::lock_guard<std::mutex> lk(g->mtx); g->sql_db = db; }
 
+// Centre frequency of the SDR samples that follow (djx_process). From then on the core tunes itself to the radio's
+// frequency within the SDR band. live: the host moves the SDR when the radio leaves the band, the radio waits for it.
+DJX_API void djx_set_center(double hz, int live)
+{
+    std::lock_guard<std::mutex> lk(g->qmtx);
+    g->auto_tune = true;
+    g->center = hz;
+    g->live = live != 0;
+}
+
 DJX_API int djx_process(const float *iq, int n)
 {
+    if (g->radio) {
+        std::unique_lock<std::mutex> ql(g->qmtx);
+        g->qcv.wait(ql, [] { return (double)g->raw_n < 0.15 * g->fs_in || g->stop; });
+        RawChunk c;
+        c.iq.assign(iq, iq + 2 * (size_t)n);
+        c.center = g->auto_tune ? g->center : 0;
+        c.fs = g->fs_in;
+        c.live = g->live;
+        g->raw.push_back(std::move(c));
+        g->raw_n += (size_t)n;
+        g->iq_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        ql.unlock();
+        g->qcv.notify_all();
+        return n;
+    }
     {   // back-pressure first, without g->mtx: channelize() would otherwise wait for the simulator while holding it,
         // and every GUI call that needs g->mtx (spectrum, retune, volume) stalled with it
         std::unique_lock<std::mutex> ql(g->qmtx);
         g->qcv.wait(ql, [] { return g->q.size() < 15 || g->stop || g->backend != 1; });
     }
     std::lock_guard<std::mutex> lk(g->mtx);
-    if (g->radio) wide_floor(g, iq, n);
     g->iq_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (g->radio) {                                  // the radio switched between its receivers (main / BK1068)
-        int m = g->want_wfm ? MODE_WFM : (g->mode == MODE_WFM ? MODE_FM : g->mode);
-        if (m != g->mode) { g->mode = m; design_decimator(g); g->rf_buf.clear(); }
-    }
     channelize(g, iq, n);
     return (int)g->audio.size();
 }
@@ -802,7 +938,7 @@ DJX_API void djx_status(Status *out)
         st.mips = g->mips;
         st.uart_tx = t.uart_tx_bytes; st.uart_rx = t.uart_rx_bytes; st.i2c_lines = t.i2c_lines_rx; st.halted = (unsigned)t.halted;
         std::lock_guard<std::mutex> ql(g->qmtx);
-        st.fw_queue = (int)g->q.size();
+        st.fw_queue = g->radio ? (int)((double)g->raw_n * 100 / g->fs_in) : (int)g->q.size();
     }
     *out = st;
 }
@@ -906,6 +1042,8 @@ DJX_API const char *djx_radio_load(const char *cpu_flash, const char *cpu_option
         e = rxcpu_init(cpu_flash, cpu_option, eeprom);
         if (e) { err = e; return err.c_str(); }
         rxcpu_set_dsp_link(radio_to_dsp, radio_dsp_ready);
+        rxcpu_set_dsp_pins(radio_dsp_pin);
+        rxcpu_set_tune_hook(radio_on_tune);
         g->dsp_bin = dsp_bin;
         g->dsp_dis = dsp_dis;
         g->dsp_run = false;

@@ -52,6 +52,7 @@ class Engine:
         self.rt_factor = 0.0
         self.last_audio = np.zeros(0, np.int16)
         self.err = ''
+        self.tuned_n = -1
 
     def open(self, src):
         with self.lock:
@@ -60,16 +61,25 @@ class Engine:
             self.src = src
             self.core.set_input_rate(src.rate, self.freq - src.center)
             self.retune(self.freq)
+            self.tuned_n = -1
 
     def retune(self, hz):
         self.freq = hz
         if not self.src:
             return
-        off = hz - self.src.center
-        lim = self.src.rate * 0.45
-        if abs(off) > lim and self.src.tune(hz - self.src.rate / 4):   # live SDR: move the centre
-            off = hz - self.src.center
-        self.core.set_offset(off)
+        if abs(hz - self.src.center) > self.src.rate * 0.4 and self.src.tune(hz + self.src.rate / 4):
+            # live SDR: moved the centre (the radio in the lower half: scans go up); the USB transfer under way still
+            # carries the old band
+            self.src.read(int(self.src.rate * 0.02))
+        # within the band the core follows the radio by itself
+        self.core.set_center(self.src.center, live=not isinstance(self.src, D.WavSource))
+
+    def follow_radio(self):
+        """the CPU firmware tunes the receiver: keep the SDR band on it (engine thread, before every block)"""
+        hz, n = self.core.tuned()
+        if n != self.tuned_n and hz:
+            self.tuned_n = n
+            self.retune(float(hz))
 
     def offset_ok(self):
         return self.src is not None and abs(self.freq - self.src.center) < self.src.rate * 0.48
@@ -95,6 +105,7 @@ class Engine:
             with self.lock:
                 n = int(self.src.rate * blk_t)
                 try:
+                    self.follow_radio()
                     x = self.src.read(n)
                 except Exception as e:
                     self.err = str(e)
@@ -390,7 +401,6 @@ class App:
             if hz != getattr(self, 'tuned_hz', None):
                 self.tuned_hz = hz
                 self.log(f'radio tunes {hz / 1e6:.6f} MHz')
-            self.e.retune(float(hz))
             src = self.e.src
             if src is not None and not isinstance(src, D.WavSource):
                 t = self.src_lbl.cget('text')

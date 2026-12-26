@@ -27,6 +27,8 @@ uint8_t rxcpu_port_dir(int port);
 void rxcpu_set_dsp_clock(int on);
 void rxcpu_set_dsp_heartbeat(int (*level)(void));   // CPU PC5 <- DSP GPIO10 (CPU DSP watchdog); unset = fake clock
 void rxcpu_set_dsp_pins(int (*level)(int pin));     // CPU PC0 <- DSP GPIO14, P7.3 <- GPIO15 (scan stop); unset = high
+// called inside rxcpu_run() when the firmware tunes the main receiver; returns 0 to end that rxcpu_run() at once
+void rxcpu_set_tune_hook(int (*tuned)(uint32_t hz));
 void rxcpu_set_keys(uint32_t mask);          // bit n = key code n pressed (0..15 matrix, 16/17 direct)
 uint32_t rxcpu_scan_passes(void);            // full key-matrix scans the firmware has done so far
 void rxcpu_encoder(int which, int steps);     // 0 = main dial (IRQ9), 1 = volume (IRQ11); + = clockwise

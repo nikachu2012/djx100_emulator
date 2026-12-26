@@ -312,7 +312,7 @@ struct Board {
                 double n = (lmx_reg[4] & 0xFFF) + (den > 0 ? (double)(((lmx_reg[1] & 0xFF) << 16) | lmx_reg[2]) / den : 0);
                 double lo = n * fpd * pre[lmx_reg[4] >> 15] / (cd1[(r6 >> 8) & 3] * cd2[(r6 >> 10) & 7]);
                 double f = lo - 243.95e6;
-                if (f > 1e6 && f < 2e9 && !stock_app) { tuned_hz = (uint32_t)(f + 0.5); tune_count++; }
+                if (f > 1e6 && f < 2e9 && !stock_app) tuned((uint32_t)(f + 0.5));
                 lmx_freq = (uint32_t)(f + 0.5);
                 if (getenv("RX_LMXLOG")) fprintf(stderr, "%10.4f LMX R0: f = %.0f Hz\n", cycles / ICLK, f);
             }
@@ -352,6 +352,9 @@ struct Board {
     uint8_t enc_pins = 0xAA;
     int enc_q[2] = {0, 0};
     uint32_t tuned_hz = 0, tune_count = 0;
+    int (*on_tune)(uint32_t hz) = nullptr;  // rxcpu_set_tune_hook
+    bool slice_cut = false;                 // end the current rxcpu_run() now
+    void tuned(uint32_t hz) { tuned_hz = hz; tune_count++; if (on_tune && !on_tune(hz)) slice_cut = true; }
     unsigned cpi = getenv("RX_CPI") ? (unsigned)atoi(getenv("RX_CPI")) : 4;   // ICLK cycles per instruction (the idle main loop redraws the LCD: fewer instructions per second = less host load). 8 made busy screens (menus) run their main loop - and so the key scan - at ~7 passes/s instead of 100: keys got lost
     bool prof = getenv("RX_PROF") != nullptr;
     std::map<uint32_t, uint64_t> prof_hist;                   // P4.1/P4.3/P4.5/P4.7 levels
@@ -973,8 +976,7 @@ void cpu_hook(unsigned int addr)
         return;
     }
     if (addr == 0xFFE420ECu) {                     // FUN_ffe420ec(freq_hz): tunes the receiver (1st IF 243.95 MHz)
-        B->tuned_hz = (uint32_t)regs.r[1];
-        B->tune_count++;
+        B->tuned((uint32_t)regs.r[1]);
         if (!getenv("RX_HOOKS")) return;
     }
     if (addr == 0xFFE288EEu || addr == 0xFFE29104u || addr == 0xFFE290EFu) {                              // text draw (string R1, x R2, y R3)
@@ -1156,7 +1158,7 @@ static void cpu_reset(void)
     n->eeprom = o->eeprom; n->eeprom_dirty = o->eeprom_dirty; n->eeprom_path = o->eeprom_path;
     memcpy(n->adc_in, o->adc_in, sizeof n->adc_in);
     n->keys = o->keys; n->cpi = o->cpi; n->cycles = o->cycles; n->insns = o->insns;
-    n->tuned_hz = o->tuned_hz; n->tune_count = o->tune_count;
+    n->tuned_hz = o->tuned_hz; n->tune_count = o->tune_count; n->on_tune = o->on_tune;
     n->dsp_ready = o->dsp_ready;
     n->dsp_heartbeat = o->dsp_heartbeat; n->dsp_clock = o->dsp_clock; n->dsp_pins = o->dsp_pins;
     memcpy(n->dac, o->dac, sizeof n->dac);
@@ -1180,7 +1182,8 @@ extern "C" const char *rxcpu_run(double seconds)
     for (int w = 0; w < 2; w++)
         if (b.enc_q[w]) { int d = b.enc_q[w] > 0 ? 1 : -1; b.encoder(w, d); b.enc_q[w] -= d; }
     uint64_t end = b.cycles + (uint64_t)(seconds * ICLK);
-    while (b.cycles < end && !b.halted) {
+    b.slice_cut = false;
+    while (b.cycles < end && !b.halted && !b.slice_cut) {
         if (b.waiting) {
             uint64_t t = std::min(end, b.next_event());
             if (t > b.cycles) b.cycles = t;
@@ -1268,6 +1271,7 @@ extern "C" uint8_t rxcpu_port_dir(int port) { return B->R(0x8C000 + (uint32_t)po
 extern "C" void rxcpu_set_dsp_clock(int on) { if (B) B->dsp_clock = on != 0; }
 extern "C" void rxcpu_set_dsp_heartbeat(int (*level)(void)) { if (B) B->dsp_heartbeat = level ? std::function<int()>(level) : nullptr; }
 extern "C" void rxcpu_set_dsp_pins(int (*level)(int pin)) { if (B) B->dsp_pins = level ? std::function<int(int)>(level) : nullptr; }
+extern "C" void rxcpu_set_tune_hook(int (*tuned)(uint32_t hz)) { if (B) B->on_tune = tuned; }
 extern "C" void rxcpu_set_keys(uint32_t mask) { if (B) B->keys = mask; }
 extern "C" uint32_t rxcpu_scan_passes(void) { return B ? B->scan_passes : 0; }
 extern "C" void rxcpu_encoder(int which, int steps)

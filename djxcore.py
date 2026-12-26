@@ -123,6 +123,7 @@ class Core:
         L.djx_init.argtypes = [C.c_double, C.c_double]
         L.djx_fs1.restype = C.c_double
         L.djx_set_offset.argtypes = [C.c_double]
+        L.djx_set_center.argtypes = [C.c_double, C.c_int]
         L.djx_set_if_sos.argtypes = [C.POINTER(C.c_double), C.c_int]
         L.djx_set_mode.argtypes = [C.c_int]
         L.djx_set_volume.argtypes = [C.c_double]
@@ -294,6 +295,12 @@ class Core:
         self.lib.djx_set_if_sos(arr.ctypes.data_as(C.POINTER(C.c_double)), len(sos))
 
     def set_offset(self, hz): self.lib.djx_set_offset(hz)
+
+    def set_center(self, hz, live=False):
+        """centre frequency of the samples given to process() from now on: the core follows the radio's frequency
+        itself. live: the caller moves the SDR when tuned() leaves its band (the radio waits for that)"""
+        self.lib.djx_set_center(hz, int(live))
+
     def set_mode(self, m):
         self.lib.djx_set_mode(m)
         fs1 = self.lib.djx_fs1()
