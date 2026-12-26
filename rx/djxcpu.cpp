@@ -206,6 +206,7 @@ struct Riic {
     std::map<int, I2CDev *> devs;          // 7-bit address -> device (master mode targets)
     I2CDev *cur = nullptr;
     bool addr_phase = false, rx_last = false, busy = false;
+    bool st_pending = false;               // ST accepted, START not on the bus yet
     // the slave was ACKed after the byte the firmware meant to be the last one: it drives the next byte and holds
     // SDA low, so no STOP / START can be generated until extra SCL clocks (ICCR1.CLO) let it finish (real-bus model)
     bool sda_held = false;
@@ -215,6 +216,8 @@ struct Riic {
     std::vector<uint8_t> slave_cur;
     size_t slave_pos = 0;
     int slave_state = 0;                   // 0 idle, 1 receiving
+    uint64_t slave_next = 0;               // cycle at which the next byte (or the STOP) is complete on the bus
+    void slave_pace(double us);
     std::function<void(int addr, const std::vector<uint8_t> &)> on_master_write;   // completed write transfers
     std::vector<uint8_t> mw;               // bytes of the current master write
     int mw_addr = -1;
@@ -693,7 +696,9 @@ void Riic::write_reg(int off, uint8_t v)
             return;
         }
         if ((v & 0x02) && !(reg(1) & 0x80)) {                       // start
+            st_pending = true;
             schedule(byte_us() / 2, [this] {
+                st_pending = false;
                 reg(1) = (uint8_t)((reg(1) & ~0x02) | 0xE0);        // BBSY MST TRS
                 set2(0x04);                                         // START (EEI first, TDRE a little later)
                 addr_phase = true; rx_last = false; cur = nullptr; mw.clear(); mw_addr = -1;
@@ -793,11 +798,19 @@ void Riic::start_byte(uint8_t byte)
     });
 }
 
-// slave reception: queued write transfers from another master (the DSP) addressed to SARL0
+// slave reception: queued write transfers from another master (the DSP) addressed to SARL0. The bytes take their time
+// on the bus: back to back, a line kept the CPU in the RXI1 handler for its whole length, RIIC0's START interrupt came
+// after its TXI0, and the EEPROM driver then looped in EEI0 for ever (main loop and key scan dead, issue #7)
+void Riic::slave_pace(double us)
+{
+    slave_next = b->cycles + (uint64_t)(us * ICLK / 1e6);
+    schedule(us, [] {});                                            // wakes a CPU in WAIT
+}
+
 void Riic::service_slave()
 {
     if (slave_state == 0) {
-        if (slave_in.empty() || (reg(1) & 0x80) || !(reg(0) & 0x80)) return;   // bus busy or module off
+        if (slave_in.empty() || (reg(1) & 0x80) || st_pending || !(reg(0) & 0x80)) return;   // bus busy, own START coming or module off
         slave_cur = slave_in.front();
         slave_in.pop_front();
         slave_pos = 0;
@@ -806,13 +819,14 @@ void Riic::service_slave()
         set2(0x04);                                                 // START
         reg(8) |= 0x01;                                             // AAS0
         rdrf(reg(0x0A));                                            // address byte (dummy read)
+        slave_pace(byte_us());
         return;
     }
-    if (sr2() & 0x20) return;                                       // wait until ICDRR is read
+    if ((sr2() & 0x20) || b->cycles < slave_next) return;           // ICDRR not read yet (SCL held) or byte on the bus
     if (slave_pos < slave_cur.size()) {
         uint8_t v = slave_cur[slave_pos++];
-        schedule(0, [] {});
         rdrf(v);
+        slave_pace(slave_pos < slave_cur.size() ? byte_us() : 3);   // the STOP follows the last byte after one bit
         return;
     }
     slave_state = 0;
